@@ -32,6 +32,12 @@ export interface MarketingResponse {
   status: string;
   pay_status: string | null;
   advance_amount: number | null;
+  payment_taken?: boolean;
+  payment_amount?: number | null;
+  payment_mode?: 'upi' | 'cash' | 'bank_transfer' | null;
+  upi_screenshot_url?: string | null;
+  doctor_signature_url?: string | null;
+  signed_at?: string | null;
   created_at: string;
 }
 

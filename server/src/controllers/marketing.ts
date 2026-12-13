@@ -153,6 +153,40 @@ export const getMarketingResponses = async (req: Request, res: Response) => {
   }
 };
 
+// Upload a base64 data-URL image to the Supabase "Marketing" bucket and return its public URL.
+const uploadBase64Image = async (
+  base64: string,
+  prefix: string,
+  contentType: 'image/jpeg' | 'image/png'
+): Promise<string> => {
+  // Strip the data:image prefix if present
+  const base64Data = base64.replace(/^data:image\/\w+;base64,/, '');
+  const buffer = Buffer.from(base64Data, 'base64');
+  const ext = contentType === 'image/png' ? 'png' : 'jpg';
+  const filename = `${prefix}_${Date.now()}_${Math.random().toString(36).substring(7)}.${ext}`;
+
+  const { error: uploadError } = await supabase.storage
+    .from('Marketing')
+    .upload(filename, buffer, {
+      contentType,
+      upsert: false
+    });
+
+  if (uploadError) {
+    console.error("Storage upload error:", uploadError);
+    throw new Error(`Failed to upload ${prefix} image: ${uploadError.message}`);
+  }
+
+  const { data: { publicUrl } } = supabase.storage
+    .from('Marketing')
+    .getPublicUrl(filename);
+
+  return publicUrl;
+};
+
+const PAYMENT_MODES = ['upi', 'cash', 'bank_transfer'] as const;
+type PaymentMode = typeof PAYMENT_MODES[number];
+
 export const submitMarketingResponse = async (req: Request, res: Response): Promise<void> => {
   try {
     const {
@@ -167,41 +201,66 @@ export const submitMarketingResponse = async (req: Request, res: Response): Prom
       order_details,
       photo_proof_base64,
       location,
+      payment_taken,
+      payment_amount,
+      payment_mode,
+      upi_screenshot_base64,
+      doctor_signature_base64,
+      signed_at,
     } = req.body;
 
-    let photo_proof_url = null;
+    // ---- Validation (before any upload) ----
+    const paymentTaken = payment_taken === true;
+    const isUpi = paymentTaken && payment_mode === 'upi';
 
-    // Upload photo to Supabase storage bucket "Marketing" if provided
-    if (photo_proof_base64) {
-      try {
-        // Strip the data:image prefix if present
-        const base64Data = photo_proof_base64.replace(/^data:image\/\w+;base64,/, '');
-        const buffer = Buffer.from(base64Data, 'base64');
-        const filename = `proof_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
-
-        const { data: uploadData, error: uploadError } = await supabase.storage
-          .from('Marketing')
-          .upload(filename, buffer, {
-            contentType: 'image/jpeg',
-            upsert: false
-          });
-
-        if (uploadError) {
-          console.error("Storage upload error:", uploadError);
-          throw new Error(`Failed to upload photo: ${uploadError.message}`);
-        }
-
-        // Get public URL
-        const { data: { publicUrl } } = supabase.storage
-          .from('Marketing')
-          .getPublicUrl(filename);
-        
-        photo_proof_url = publicUrl;
-      } catch (err: any) {
-        console.error("Image upload failed", err);
-        res.status(400).json({ success: false, error: err.message });
+    if (paymentTaken) {
+      const amount = Number(payment_amount);
+      if (payment_amount === null || payment_amount === undefined || payment_amount === '' || !Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ success: false, error: 'payment_amount must be a number greater than 0 when payment is taken' });
         return;
       }
+      if (!PAYMENT_MODES.includes(payment_mode)) {
+        res.status(400).json({ success: false, error: `payment_mode must be one of: ${PAYMENT_MODES.join(', ')}` });
+        return;
+      }
+      if (isUpi && !upi_screenshot_base64) {
+        res.status(400).json({ success: false, error: 'UPI screenshot is required when payment mode is UPI' });
+        return;
+      }
+      if (!doctor_signature_base64) {
+        res.status(400).json({ success: false, error: 'Doctor signature is required when payment is taken' });
+        return;
+      }
+      if (!signed_at || Number.isNaN(Date.parse(signed_at))) {
+        res.status(400).json({ success: false, error: 'signed_at must be a valid ISO timestamp when payment is taken' });
+        return;
+      }
+    }
+
+    if (!isUpi && !photo_proof_base64) {
+      res.status(400).json({ success: false, error: 'Photo proof is required' });
+      return;
+    }
+
+    // ---- Uploads to Supabase storage bucket "Marketing" ----
+    let photo_proof_url: string | null = null;
+    let upi_screenshot_url: string | null = null;
+    let doctor_signature_url: string | null = null;
+
+    try {
+      if (photo_proof_base64) {
+        photo_proof_url = await uploadBase64Image(photo_proof_base64, 'proof', 'image/jpeg');
+      }
+      if (paymentTaken) {
+        if (isUpi) {
+          upi_screenshot_url = await uploadBase64Image(upi_screenshot_base64, 'upi', 'image/jpeg');
+        }
+        doctor_signature_url = await uploadBase64Image(doctor_signature_base64, 'signature', 'image/png');
+      }
+    } catch (err: any) {
+      console.error("Image upload failed", err);
+      res.status(400).json({ success: false, error: err.message });
+      return;
     }
 
     const { data, error } = await (supabase.from as any)('marketing_responses')
@@ -219,7 +278,13 @@ export const submitMarketingResponse = async (req: Request, res: Response): Prom
         location,
         status: 'pending',
         pay_status: order_taken ? 'pay_pending' : null,
-        advance_amount: null
+        advance_amount: null,
+        payment_taken: paymentTaken,
+        payment_amount: paymentTaken ? Number(payment_amount) : null,
+        payment_mode: paymentTaken ? (payment_mode as PaymentMode) : null,
+        upi_screenshot_url,
+        doctor_signature_url,
+        signed_at: paymentTaken ? signed_at : null,
       }])
       .select()
       .single();

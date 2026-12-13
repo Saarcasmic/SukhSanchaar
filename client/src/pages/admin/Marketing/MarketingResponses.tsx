@@ -3,6 +3,12 @@ import { Search, Filter, MapPin, Eye, ExternalLink, Trash2, X, CheckCircle, Aler
 import { useAdmin } from "../../../contexts/AdminContext";
 import { MarketingResponse } from "../../../contexts/AdminContext";
 
+const PAYMENT_MODE_LABELS: Record<NonNullable<MarketingResponse['payment_mode']>, string> = {
+  upi: 'UPI',
+  cash: 'Cash',
+  bank_transfer: 'Bank Transfer',
+};
+
 // Inline Toast component
 const Toast: React.FC<{ message: string; type: 'success' | 'error'; onDismiss: () => void }> = ({ message, type, onDismiss }) => {
   useEffect(() => {
@@ -561,6 +567,56 @@ export const MarketingResponses: React.FC = () => {
                 </div>
               )}
 
+              {/* Payment Collected */}
+              <div>
+                <p className="text-sm font-medium text-ayur-red mb-3 border-b border-cream-200 pb-2">Payment Collected</p>
+                {selectedResponse.payment_taken ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-gray-50 p-4 rounded-lg border border-gray-100 text-sm">
+                      <div>
+                        <p className="text-gray-500 mb-1">Amount</p>
+                        <p className="font-bold text-gray-900">
+                          {selectedResponse.payment_amount != null ? `₹${Number(selectedResponse.payment_amount).toLocaleString('en-IN')}` : '—'}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-gray-500 mb-1">Mode</p>
+                        <p className="font-semibold text-gray-900">{selectedResponse.payment_mode ? PAYMENT_MODE_LABELS[selectedResponse.payment_mode] : '—'}</p>
+                      </div>
+                      <div>
+                        <p className="text-gray-500 mb-1">Signed At</p>
+                        <p className="font-semibold text-gray-900">
+                          {selectedResponse.signed_at
+                            ? new Date(selectedResponse.signed_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+                            : '—'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      {selectedResponse.upi_screenshot_url && (
+                        <div>
+                          <p className="text-sm font-medium text-gray-500 mb-2 border-b pb-1">UPI Confirmation</p>
+                          <a href={selectedResponse.upi_screenshot_url} target="_blank" rel="noreferrer" className="block relative group overflow-hidden rounded-lg bg-gray-100 border border-gray-200">
+                            <img src={selectedResponse.upi_screenshot_url} alt="UPI confirmation" className="w-full h-48 object-cover group-hover:opacity-90 transition-opacity" />
+                            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 bg-black/30 transition-opacity">
+                              <ExternalLink className="text-white w-8 h-8" />
+                            </div>
+                          </a>
+                        </div>
+                      )}
+                      <div>
+                        <p className="text-sm font-medium text-gray-500 mb-2 border-b pb-1">Doctor Signature</p>
+                        {selectedResponse.doctor_signature_url ? (
+                          <a href={selectedResponse.doctor_signature_url} target="_blank" rel="noreferrer" className="block rounded-lg bg-white border border-gray-200 p-2">
+                            <img src={selectedResponse.doctor_signature_url} alt="Doctor signature" className="w-full h-40 object-contain bg-white" />
+                          </a>
+                        ) : <p className="text-gray-400 text-sm italic">No signature captured</p>}
+                      </div>
+                    </div>
+                  </div>
+                ) : <p className="text-gray-400 text-sm italic">No payment collected</p>}
+              </div>
+
               {/* Image & Map */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div>
@@ -572,6 +628,8 @@ export const MarketingResponses: React.FC = () => {
                         <ExternalLink className="text-white w-8 h-8" />
                       </div>
                     </a>
+                  ) : selectedResponse.payment_mode === 'upi' ? (
+                    <p className="text-gray-400 text-sm italic">Not required (UPI payment — see UPI confirmation photo)</p>
                   ) : <p className="text-gray-400 text-sm italic">No image provided</p>}
                 </div>
 

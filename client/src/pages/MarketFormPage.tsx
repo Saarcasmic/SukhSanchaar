@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
-import { Camera, MapPin, Send, Plus, Trash2 } from "lucide-react";
+import { Camera, MapPin, Send, Plus, Trash2, PenLine } from "lucide-react";
+import SignaturePad from "../components/SignaturePad";
 
 export interface MarketingProduct {
   id: string;
@@ -10,11 +11,109 @@ export interface MarketingProduct {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:3001/api";
 
+type PaymentMode = "upi" | "cash" | "bank_transfer";
+type NamedItem = { id: string; name: string; is_active: boolean };
+
+const PAYMENT_MODES: { value: PaymentMode; label: string }[] = [
+  { value: "upi", label: "UPI" },
+  { value: "cash", label: "Cash" },
+  { value: "bank_transfer", label: "Bank Transfer" },
+];
+
+/* Dropdown lists are cached locally so a slow / failed API call on mobile
+   (e.g. serverless cold start, flaky network) never leaves a dropdown empty. */
+const CACHE_PREFIX = "market_form_list_";
+
+const readCachedList = <T,>(key: string): T[] => {
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + key);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeCachedList = (key: string, list: unknown[]) => {
+  try {
+    localStorage.setItem(CACHE_PREFIX + key, JSON.stringify(list));
+  } catch {
+    /* storage unavailable (private mode etc.) — cache is optional */
+  }
+};
+
+/** Fetch a list endpoint with timeout + exponential-backoff retries. Returns null if all attempts fail. */
+const fetchListWithRetry = async <T,>(path: string, attempts = 3): Promise<T[] | null> => {
+  for (let i = 0; i < attempts; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(`${API_BASE_URL}${path}`, { signal: controller.signal, cache: "no-store" });
+      if (response.ok) {
+        const data = await response.json();
+        return Array.isArray(data.data) ? data.data : [];
+      }
+    } catch (err) {
+      console.error(`Failed to fetch ${path} (attempt ${i + 1}/${attempts})`, err);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 1000 * 2 ** i));
+  }
+  return null;
+};
+
+/** Downscale + JPEG-compress a camera image to keep mobile upload payloads small. */
+const compressImage = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onloadend = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Could not read image"));
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        let width = img.width;
+        let height = img.height;
+        // Opt 6: Reduced from 1200 to 800 for smaller payloads over mobile networks
+        const maxDimension = 800;
+
+        if (width > height) {
+          if (width > maxDimension) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          }
+        } else {
+          if (height > maxDimension) {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx?.drawImage(img, 0, 0, width, height);
+
+        // Opt 6: Adaptive quality — start at 0.7, drop to 0.5 if result > ~500KB
+        let compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
+        if (compressedBase64.length > 680000) {
+          compressedBase64 = canvas.toDataURL("image/jpeg", 0.5);
+        }
+        resolve(compressedBase64);
+      };
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+
 const MarketFormPage: React.FC = () => {
-  const [productsList, setProductsList] = useState<MarketingProduct[]>([]);
-  const [teamList, setTeamList] = useState<{id: string; name: string; is_active: boolean}[]>([]);
-  const [areaList, setAreaList] = useState<{id: string; name: string; is_active: boolean}[]>([]);
-  
+  const [productsList, setProductsList] = useState<MarketingProduct[]>(() => readCachedList<MarketingProduct>("products"));
+  const [teamList, setTeamList] = useState<NamedItem[]>(() => readCachedList<NamedItem>("team"));
+  const [areaList, setAreaList] = useState<NamedItem[]>(() => readCachedList<NamedItem>("areas"));
+  const [teamLoading, setTeamLoading] = useState(false);
+  const [areasLoading, setAreasLoading] = useState(false);
+
   // Form State
   const [date, setDate] = useState<string>(new Date().toISOString().split("T")[0]);
   const [timeOfVisit, setTimeOfVisit] = useState<string>(
@@ -30,11 +129,25 @@ const MarketFormPage: React.FC = () => {
   const [photoProofBase64, setPhotoProofBase64] = useState<string>("");
   const [location, setLocation] = useState<{ latitude: number; longitude: number } | null>(null);
 
+  // Payment collection
+  const [paymentTaken, setPaymentTaken] = useState(false);
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentMode, setPaymentMode] = useState<PaymentMode | "">("");
+  const [upiPhotoBase64, setUpiPhotoBase64] = useState("");
+  const [signature, setSignature] = useState<{ dataUrl: string; signedAt: string } | null>(null);
+  const [isSignOpen, setIsSignOpen] = useState(false);
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitSuccess, setSubmitSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const upiInputRef = useRef<HTMLInputElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+
+  const isUpi = paymentTaken && paymentMode === "upi";
+  const amountNumber = Number(paymentAmount);
+  const canSign = paymentTaken && amountNumber > 0 && paymentMode !== "" && doctorShopName.trim() !== "";
 
   useEffect(() => {
     fetchProducts();
@@ -43,40 +156,41 @@ const MarketFormPage: React.FC = () => {
     getLocation();
   }, []);
 
+  // The doctor signs off on a specific doctor/amount/mode — any change invalidates the signature.
+  useEffect(() => {
+    setSignature(null);
+  }, [paymentAmount, paymentMode, doctorShopName]);
+
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [error]);
+
   const fetchProducts = async () => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/marketing/products`);
-      if (response.ok) {
-        const data = await response.json();
-        setProductsList(data.data || []);
-      }
-    } catch (err) {
-      console.error("Failed to fetch marketing products", err);
+    const list = await fetchListWithRetry<MarketingProduct>("/marketing/products");
+    if (list) {
+      setProductsList(list);
+      writeCachedList("products", list);
     }
   };
 
   const fetchTeam = async () => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/marketing/team`);
-      if (response.ok) {
-        const data = await response.json();
-        setTeamList(data.data || []);
-      }
-    } catch (err) {
-      console.error("Failed to fetch marketing team", err);
+    setTeamLoading(true);
+    const list = await fetchListWithRetry<NamedItem>("/marketing/team");
+    if (list) {
+      setTeamList(list);
+      writeCachedList("team", list);
     }
+    setTeamLoading(false);
   };
 
   const fetchAreas = async () => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/marketing/areas`);
-      if (response.ok) {
-        const data = await response.json();
-        setAreaList(data.data || []);
-      }
-    } catch (err) {
-      console.error("Failed to fetch marketing areas", err);
+    setAreasLoading(true);
+    const list = await fetchListWithRetry<NamedItem>("/marketing/areas");
+    if (list) {
+      setAreaList(list);
+      writeCachedList("areas", list);
     }
+    setAreasLoading(false);
   };
 
   const getLocation = () => {
@@ -95,49 +209,17 @@ const MarketFormPage: React.FC = () => {
     }
   };
 
-  const handlePhotoCapture = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement("canvas");
-          let width = img.width;
-          let height = img.height;
-          // Opt 6: Reduced from 1200 to 800 for smaller payloads over mobile networks
-          const maxDimension = 800;
-
-          if (width > height) {
-            if (width > maxDimension) {
-              height = Math.round((height * maxDimension) / width);
-              width = maxDimension;
-            }
-          } else {
-            if (height > maxDimension) {
-              width = Math.round((width * maxDimension) / height);
-              height = maxDimension;
-            }
-          }
-
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          ctx?.drawImage(img, 0, 0, width, height);
-          
-          // Opt 6: Adaptive quality — start at 0.7, drop to 0.5 if result > ~500KB
-          let compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
-          if (compressedBase64.length > 680000) {
-            compressedBase64 = canvas.toDataURL("image/jpeg", 0.5);
-          }
-          
-          setPhotoProofBase64(compressedBase64);
-        };
-        img.src = reader.result as string;
-      };
-      reader.readAsDataURL(file);
-    }
-  };
+  const handleImageCapture =
+    (setter: (base64: string) => void) => async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        setter(await compressImage(file));
+      } catch (err) {
+        console.error("Image processing failed", err);
+        setError("Could not process the photo. Please try again.");
+      }
+    };
 
   const handleAddOrderItem = () => {
     setOrderDetails([...orderDetails, { product_name: "", quantity: 1 }]);
@@ -145,11 +227,33 @@ const MarketFormPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!doctorShopName || !area || !photoProofBase64) {
-      setError("Please fill in required fields including a live photo proof.");
+    if (!doctorShopName || !area) {
+      setError("Please fill in all required fields.");
       return;
     }
-    
+    if (paymentTaken) {
+      if (!(amountNumber > 0)) {
+        setError("Please enter the amount collected.");
+        return;
+      }
+      if (!paymentMode) {
+        setError("Please select the payment mode.");
+        return;
+      }
+      if (paymentMode === "upi" && !upiPhotoBase64) {
+        setError("Please take a photo of the UPI payment confirmation.");
+        return;
+      }
+      if (!signature) {
+        setError("Please get the doctor's acknowledgment signature.");
+        return;
+      }
+    }
+    if (!isUpi && !photoProofBase64) {
+      setError("Please take a live photo proof.");
+      return;
+    }
+
     setIsSubmitting(true);
     setError(null);
 
@@ -167,8 +271,15 @@ const MarketFormPage: React.FC = () => {
           samples_given: samplesGiven,
           order_taken: orderTaken,
           order_details: orderTaken ? orderDetails : [],
-          photo_proof_base64: photoProofBase64,
+          // For UPI payments the UPI confirmation photo replaces the live photo proof
+          photo_proof_base64: isUpi ? null : photoProofBase64,
           location: location,
+          payment_taken: paymentTaken,
+          payment_amount: paymentTaken ? amountNumber : null,
+          payment_mode: paymentTaken ? paymentMode : null,
+          upi_screenshot_base64: isUpi ? upiPhotoBase64 : null,
+          doctor_signature_base64: paymentTaken ? signature?.dataUrl ?? null : null,
+          signed_at: paymentTaken ? signature?.signedAt ?? null : null,
         }),
       });
 
@@ -188,6 +299,12 @@ const MarketFormPage: React.FC = () => {
       setOrderDetails([]);
       setPhotoProofBase64("");
       if (fileInputRef.current) fileInputRef.current.value = "";
+      setPaymentTaken(false);
+      setPaymentAmount("");
+      setPaymentMode("");
+      setUpiPhotoBase64("");
+      setSignature(null);
+      if (upiInputRef.current) upiInputRef.current.value = "";
 
       // Opt 4: Instead of a full page reload, reset state in-place after showing success
       setTimeout(() => {
@@ -263,7 +380,7 @@ const MarketFormPage: React.FC = () => {
           className="p-6 sm:p-8 space-y-6"
         >
           {error && (
-            <div className="p-4 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>
+            <div ref={errorRef} className="p-4 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>
           )}
 
           {/* Date and Time */}
@@ -296,9 +413,12 @@ const MarketFormPage: React.FC = () => {
               required
               value={marketingPersonName}
               onChange={(e) => setMarketingPersonName(e.target.value)}
+              onFocus={() => { if (teamList.length === 0 && !teamLoading) fetchTeam(); }}
               className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-ayur-red"
             >
-              <option value="">Select Your Name</option>
+              <option value="">
+                {teamList.length === 0 ? (teamLoading ? "Loading names..." : "Could not load names — tap again to retry") : "Select Your Name"}
+              </option>
               {teamList.filter(t => t.is_active).map(t => (
                 <option key={t.id} value={t.name}>{t.name}</option>
               ))}
@@ -323,9 +443,12 @@ const MarketFormPage: React.FC = () => {
               required
               value={area}
               onChange={(e) => setArea(e.target.value)}
+              onFocus={() => { if (areaList.length === 0 && !areasLoading) fetchAreas(); }}
               className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-ayur-red"
             >
-              <option value="">Select Area</option>
+              <option value="">
+                {areaList.length === 0 ? (areasLoading ? "Loading areas..." : "Could not load areas — tap again to retry") : "Select Area"}
+              </option>
               {areaList.filter(a => a.is_active).map(a => <option key={a.id} value={a.name}>{a.name}</option>)}
             </select>
           </div>
@@ -445,6 +568,125 @@ const MarketFormPage: React.FC = () => {
           </div>
 
           <div className="border-t border-gray-200 pt-6">
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-gray-700 mb-3">Did you take a payment? *</label>
+              <div className="flex bg-gray-100/80 p-1.5 rounded-xl border border-gray-200 shadow-inner">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaymentTaken(false);
+                    setPaymentAmount("");
+                    setPaymentMode("");
+                    setUpiPhotoBase64("");
+                    setSignature(null);
+                  }}
+                  className={`flex-1 py-3 px-4 rounded-lg font-bold text-[15px] transition-all duration-200 flex items-center justify-center gap-2 ${!paymentTaken ? 'bg-white text-gray-800 shadow-sm border border-gray-200/50' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-200/50'}`}
+                >
+                  No
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentTaken(true)}
+                  className={`flex-1 py-3 px-4 rounded-lg font-bold text-[15px] transition-all duration-200 flex items-center justify-center gap-2 ${paymentTaken ? 'bg-green-500 text-white shadow ring-2 ring-green-500/20' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-200/50'}`}
+                >
+                  Yes, Payment Taken
+                </button>
+              </div>
+            </div>
+
+            {paymentTaken && (
+              <div className="space-y-5 bg-gray-50 p-4 rounded-lg">
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Amount Collected (₹) *</label>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min="1"
+                    step="any"
+                    required
+                    value={paymentAmount}
+                    onChange={(e) => setPaymentAmount(e.target.value)}
+                    className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-ayur-red bg-white"
+                    placeholder="Enter amount"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">Payment Mode *</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {PAYMENT_MODES.map((m) => (
+                      <button
+                        key={m.value}
+                        type="button"
+                        onClick={() => setPaymentMode(m.value)}
+                        className={`py-2.5 px-2 rounded-lg border text-sm font-semibold transition-all ${paymentMode === m.value ? 'bg-ayur-red text-white border-ayur-red shadow-md' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'}`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {paymentMode === "upi" && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-2">UPI Payment Confirmation Photo *</label>
+                    <div className="flex flex-col items-center justify-center p-6 border-2 border-dashed border-gray-300 rounded-lg bg-white relative overflow-hidden">
+                      {upiPhotoBase64 ? (
+                        <img src={upiPhotoBase64} alt="UPI confirmation" className="max-h-64 object-contain rounded-lg shadow-sm" />
+                      ) : (
+                        <div className="text-center text-gray-500">
+                          <Camera className="w-10 h-10 mx-auto mb-2 opacity-50" />
+                          <p className="text-sm">Tap to photograph the payment confirmation screen</p>
+                        </div>
+                      )}
+                      {/* Live camera only (same as live photo proof) — reduces gallery spoofing */}
+                      <input
+                        ref={upiInputRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleImageCapture(setUpiPhotoBase64)}
+                        required={!upiPhotoBase64}
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">Doctor Acknowledgment Sign *</label>
+                  {signature ? (
+                    <div className="bg-white border border-gray-300 rounded-lg p-3">
+                      <img src={signature.dataUrl} alt="Doctor signature" className="max-h-28 mx-auto object-contain" />
+                      <div className="flex items-center justify-between mt-2 text-xs text-gray-500">
+                        <span>Signed {new Date(signature.signedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</span>
+                        <button type="button" onClick={() => setIsSignOpen(true)} className="text-ayur-red font-medium">
+                          Re-sign
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!canSign}
+                        onClick={() => setIsSignOpen(true)}
+                        className={`w-full py-3 rounded-lg border-2 border-dashed font-semibold flex items-center justify-center gap-2 transition-colors ${canSign ? 'border-ayur-red text-ayur-red bg-white hover:bg-red-50' : 'border-gray-300 text-gray-400 bg-gray-100 cursor-not-allowed'}`}
+                      >
+                        <PenLine className="w-5 h-5" /> Get Doctor's Signature
+                      </button>
+                      {!canSign && (
+                        <p className="text-xs text-gray-500 mt-1">Enter doctor/shop name, amount and payment mode first.</p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {!isUpi && (
+          <div className="border-t border-gray-200 pt-6">
             <label className="block text-sm font-medium text-gray-700 mb-2">Live Photo Proof *</label>
             <div className="flex flex-col items-center justify-center p-6 border-2 border-dashed border-gray-300 rounded-lg bg-gray-50 relative overflow-hidden">
               {photoProofBase64 ? (
@@ -461,12 +703,13 @@ const MarketFormPage: React.FC = () => {
                 type="file"
                 accept="image/*"
                 capture="environment"
-                onChange={handlePhotoCapture}
+                onChange={handleImageCapture(setPhotoProofBase64)}
                 required={!photoProofBase64}
                 className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
               />
             </div>
           </div>
+          )}
 
           {location && (
             <div className="flex items-center gap-2 text-sm text-green-700 bg-green-50 p-3 rounded-lg">
@@ -492,6 +735,20 @@ const MarketFormPage: React.FC = () => {
           </button>
         </form>
       </div>
+
+      {paymentMode && (
+        <SignaturePad
+          open={isSignOpen}
+          doctorName={doctorShopName}
+          amount={amountNumber}
+          paymentMode={paymentMode}
+          onCancel={() => setIsSignOpen(false)}
+          onConfirm={(dataUrl, signedAt) => {
+            setSignature({ dataUrl, signedAt });
+            setIsSignOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 };
