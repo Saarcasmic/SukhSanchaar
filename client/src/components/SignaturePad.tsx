@@ -6,6 +6,8 @@ interface SignaturePadProps {
   doctorName: string;
   amount: number;
   paymentMode: 'upi' | 'cash' | 'bank_transfer';
+  /** Text of the confirm button. Defaults to "Confirm". */
+  confirmLabel?: string;
   onCancel: () => void;
   onConfirm: (signatureDataUrl: string, signedAt: string) => void; // PNG data URL, ISO timestamp
 }
@@ -37,6 +39,7 @@ const SignaturePad: React.FC<SignaturePadProps> = ({
   doctorName,
   amount,
   paymentMode,
+  confirmLabel = 'Confirm',
   onCancel,
   onConfirm,
 }) => {
@@ -235,7 +238,7 @@ const SignaturePad: React.FC<SignaturePadProps> = ({
             disabled={!hasDrawn}
             className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-ayur-red text-white font-bold hover:bg-ayur-red/90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Check className="w-4 h-4" /> Confirm
+            <Check className="w-4 h-4" /> {confirmLabel}
           </button>
         </div>
       </div>

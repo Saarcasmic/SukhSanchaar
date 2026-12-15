@@ -147,7 +147,6 @@ const MarketFormPage: React.FC = () => {
 
   const isUpi = paymentTaken && paymentMode === "upi";
   const amountNumber = Number(paymentAmount);
-  const canSign = paymentTaken && amountNumber > 0 && paymentMode !== "" && doctorShopName.trim() !== "";
 
   useEffect(() => {
     fetchProducts();
@@ -225,35 +224,41 @@ const MarketFormPage: React.FC = () => {
     setOrderDetails([...orderDetails, { product_name: "", quantity: 1 }]);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!doctorShopName || !area) {
-      setError("Please fill in all required fields.");
-      return;
-    }
+  /** Checks every required field except the signature. Returns an error message, or null if valid. */
+  const validateFields = (): string | null => {
+    if (!marketingPersonName || !doctorShopName.trim() || !area) return "Please fill in all required fields.";
     if (paymentTaken) {
-      if (!(amountNumber > 0)) {
-        setError("Please enter the amount collected.");
-        return;
-      }
-      if (!paymentMode) {
-        setError("Please select the payment mode.");
-        return;
-      }
-      if (paymentMode === "upi" && !upiPhotoBase64) {
-        setError("Please take a photo of the UPI payment confirmation.");
-        return;
-      }
-      if (!signature) {
-        setError("Please get the doctor's acknowledgment signature.");
-        return;
-      }
+      if (!(amountNumber > 0)) return "Please enter the amount collected.";
+      if (!paymentMode) return "Please select the payment mode.";
+      if (paymentMode === "upi" && !upiPhotoBase64) return "Please take a photo of the UPI payment confirmation.";
     }
-    if (!isUpi && !photoProofBase64) {
-      setError("Please take a live photo proof.");
+    if (!isUpi && !photoProofBase64) return "Please take a live photo proof.";
+    return null;
+  };
+
+  /* The browser's native `required` check runs before this fires, so reaching here means every
+     * field is filled. When a payment was taken, the doctor's signature is the LAST step:
+     confirming it submits the report immediately (see SignaturePad onConfirm), so a doctor can
+     never sign for a report that is not submitted. */
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    const validationError = validateFields();
+    if (validationError) {
+      setError(validationError);
       return;
     }
+    setError(null);
+    if (paymentTaken) {
+      // Already signed => a previous submit failed (e.g. network); retry with the same signature.
+      if (signature) submitReport(signature);
+      else setIsSignOpen(true);
+      return;
+    }
+    submitReport(null);
+  };
 
+  const submitReport = async (sig: { dataUrl: string; signedAt: string } | null) => {
     setIsSubmitting(true);
     setError(null);
 
@@ -278,8 +283,8 @@ const MarketFormPage: React.FC = () => {
           payment_amount: paymentTaken ? amountNumber : null,
           payment_mode: paymentTaken ? paymentMode : null,
           upi_screenshot_base64: isUpi ? upiPhotoBase64 : null,
-          doctor_signature_base64: paymentTaken ? signature?.dataUrl ?? null : null,
-          signed_at: paymentTaken ? signature?.signedAt ?? null : null,
+          doctor_signature_base64: paymentTaken ? sig?.dataUrl ?? null : null,
+          signed_at: paymentTaken ? sig?.signedAt ?? null : null,
         }),
       });
 
@@ -653,34 +658,9 @@ const MarketFormPage: React.FC = () => {
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Doctor Acknowledgment Sign *</label>
-                  {signature ? (
-                    <div className="bg-white border border-gray-300 rounded-lg p-3">
-                      <img src={signature.dataUrl} alt="Doctor signature" className="max-h-28 mx-auto object-contain" />
-                      <div className="flex items-center justify-between mt-2 text-xs text-gray-500">
-                        <span>Signed {new Date(signature.signedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</span>
-                        <button type="button" onClick={() => setIsSignOpen(true)} className="text-ayur-red font-medium">
-                          Re-sign
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        disabled={!canSign}
-                        onClick={() => setIsSignOpen(true)}
-                        className={`w-full py-3 rounded-lg border-2 border-dashed font-semibold flex items-center justify-center gap-2 transition-colors ${canSign ? 'border-ayur-red text-ayur-red bg-white hover:bg-red-50' : 'border-gray-300 text-gray-400 bg-gray-100 cursor-not-allowed'}`}
-                      >
-                        <PenLine className="w-5 h-5" /> Get Doctor's Signature
-                      </button>
-                      {!canSign && (
-                        <p className="text-xs text-gray-500 mt-1">Enter doctor/shop name, amount and payment mode first.</p>
-                      )}
-                    </>
-                  )}
-                </div>
+                <p className="text-xs text-gray-500">
+                  The doctor's acknowledgment signature is the last step — signing submits the report.
+                </p>
               </div>
             )}
           </div>
@@ -731,7 +711,17 @@ const MarketFormPage: React.FC = () => {
               isSubmitting ? "bg-gray-400 cursor-not-allowed" : "bg-ayur-red hover:bg-ayur-red/90 shadow-md"
             }`}
           >
-            {isSubmitting ? "Submitting..." : "Submit Report"}
+            {isSubmitting ? (
+              "Submitting..."
+            ) : paymentTaken && signature ? (
+              "Retry Submit (already signed)"
+            ) : paymentTaken ? (
+              <>
+                <PenLine className="w-5 h-5" /> Get Doctor's Signature &amp; Submit
+              </>
+            ) : (
+              "Submit Report"
+            )}
           </button>
         </form>
       </div>
@@ -742,10 +732,13 @@ const MarketFormPage: React.FC = () => {
           doctorName={doctorShopName}
           amount={amountNumber}
           paymentMode={paymentMode}
+          confirmLabel="Confirm & Submit"
           onCancel={() => setIsSignOpen(false)}
           onConfirm={(dataUrl, signedAt) => {
-            setSignature({ dataUrl, signedAt });
+            const sig = { dataUrl, signedAt };
+            setSignature(sig);
             setIsSignOpen(false);
+            submitReport(sig);
           }}
         />
       )}
